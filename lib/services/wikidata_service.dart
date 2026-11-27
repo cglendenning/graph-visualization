@@ -6,8 +6,10 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../models/node_category.dart';
+import '../models/wikidata_profile.dart';
 import '../models/wikidata_node.dart';
 import 'wikidata_category_map.dart';
+import 'wikidata_profile_store.dart';
 
 typedef UrlFetcher = Future<String> Function(Uri url);
 
@@ -23,15 +25,23 @@ typedef UrlFetcher = Future<String> Function(Uri url);
 /// random, and one neighbor is drawn at random from each. That is
 /// what makes a second visit to the same topic look different.
 class WikidataService {
-  WikidataService({UrlFetcher? fetcher, Random? random})
-      : _fetch = fetcher ?? _httpFetch,
-        _random = random ?? Random();
+  WikidataService({
+    UrlFetcher? fetcher,
+    Random? random,
+    WikidataProfileStore? profileStore,
+  })
+    : _fetch = fetcher ?? _httpFetch,
+      _random = random ?? Random(),
+      _profileStore = profileStore ?? LocalWikidataProfileStore();
 
   final UrlFetcher _fetch;
   final Random _random;
+  final WikidataProfileStore _profileStore;
 
   final Map<String, List<PropertyLink>> _propertyCache = {};
   final Map<String, WikidataNode> _nodeCache = {};
+  final Map<String, WikidataProfile> _profileCache = {};
+  Future<void>? _profileLoad;
 
   /// Whether an item's Wikipedia lead runs to a real paragraph.
   ///
@@ -39,6 +49,11 @@ class WikidataService {
   /// below a paragraph once it has one, and a wrong answer here only costs a
   /// slightly duller satellite.
   final Map<String, bool> _hasParagraph = {};
+
+  /// Whether an item's Wikipedia article carries a lead pageimage.
+  /// Collected alongside the intro check at zero extra network cost so
+  /// starting topics and satellites can mildly prefer illustrated subjects.
+  final Map<String, bool> _hasImage = {};
 
   /// Rosettes drawn ahead of time for satellites currently on screen.
   ///
@@ -74,6 +89,16 @@ class WikidataService {
 
   static const int seatCount = 6;
 
+  /// Properties selected for the reader. A raw item can have hundreds of
+  /// statements; these are the facts that make a topic understandable.
+  static const List<String> profileProperties = [
+    'P31', 'P106', 'P39', 'P101', 'P463', 'P551', 'P1344',
+    'P569', 'P570', 'P571', 'P577', 'P580', 'P582', 'P585',
+    'P276', 'P19', 'P20', 'P17', 'P131', 'P36', 'P740', 'P937',
+    'P50', 'P57', 'P58', 'P86', 'P175', 'P178', 'P123', 'P136',
+    'P272', 'P144', 'P527', 'P166', 'P1411', 'P800', 'P1346',
+  ];
+
   /// How many rows to pull per property before picking one at random.
   ///
   ///
@@ -107,7 +132,7 @@ class WikidataService {
   /// tested — still 12. Six seats therefore fill comfortably at the top tier,
   /// and the floor never drops below twelve here. Genuinely thin topics fall
   /// through to the unbounded pass below, which is what keeps the six.
-  static const List<int> notabilityTiers = [60, 25, 12];
+  static const List<int> notabilityTiers = [80, 35, 15];
 
   /// Shortest Wikipedia intro that counts as a real paragraph.
   ///
@@ -119,6 +144,13 @@ class WikidataService {
 
   /// Titles asked for in one intro lookup; the extracts API caps it at twenty.
   static const int introBatchSize = 20;
+
+  /// How deep into a day's most-read ranking to draw starting topics from.
+  ///
+  /// The full top-1000 tail holds many ephemeral stubs and niche sports
+  /// results; keeping the top 250 (and biasing toward the top 150) lands on
+  /// evergreen, widely recognizable subjects while preserving variety.
+  static const int mainstreamTopPool = 250;
 
   /// Candidates drawn from one day's most-read list before checking them.
   static const int mainstreamCandidates = 20;
@@ -165,6 +197,18 @@ class WikidataService {
     'P4224', // category contains
     'P1754', // category related to list
     'P6365', // member category
+    'P21', // sex or gender — rarely an interesting hop
+    'P735', // given name
+    'P734', // family name
+    'P1412', // languages spoken, written or signed
+    'P6886', // writing language
+    'P2936', // language used
+    'P2439', // language
+    'P2959', // permanent duplicated item
+    'P1435', // heritage designation
+    'P1853', // blood type
+    'P38', // currency
+    'P421', // located in time zone
   };
 
   /// Wikimedia's own pages — categories, list articles, templates,
@@ -193,25 +237,72 @@ class WikidataService {
     caseSensitive: false,
   );
 
+  /// Ephemeral, list, and index articles that spike in daily pageviews
+  /// without making strong editorial starting topics.
+  static final RegExp _ephemeralTitle = RegExp(
+    r'^(List of|Lists of|Deaths in|Timeline of|Index of|Outline of|'
+    r'Glossary of|Bibliography of|\d{4}(?:\s|$|[–-]))|'
+    r'\((?:disambiguation|filmography|discography|season)\)$',
+    caseSensitive: false,
+  );
+
+  /// Extracts a clean `File:...` title from a Wikidata P18/P10/P51 value.
+  ///
+  /// Wikidata SPARQL returns media properties as full Special:FilePath URIs
+  /// (e.g. `http://commons.wikimedia.org/wiki/Special:FilePath/Foo%20bar.jpg`).
+  /// Passing that raw URI to Commons fails with `missing: true`, so we
+  /// normalize both URIs and bare filenames into a canonical `File:` title.
+  static String? extractCommonsFileName(String? raw) {
+    if (raw == null) return null;
+    var trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null || uri.pathSegments.isEmpty) return null;
+      final segments = uri.pathSegments;
+      final filePathIdx = segments.indexWhere(
+        (s) => s.toLowerCase() == 'special:filepath',
+      );
+      if (filePathIdx != -1 && filePathIdx + 1 < segments.length) {
+        trimmed = segments.sublist(filePathIdx + 1).join('/');
+      } else {
+        trimmed = segments.last;
+      }
+      try {
+        trimmed = Uri.decodeComponent(trimmed);
+      } on ArgumentError {
+        // Keep raw segment if percent-encoding is malformed.
+      }
+    }
+
+    trimmed = trimmed.replaceAll('_', ' ').trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.toLowerCase().startsWith('file:')) {
+      final rest = trimmed.substring(5).trim();
+      return rest.isEmpty ? null : 'File:$rest';
+    }
+    return 'File:$trimmed';
+  }
+
   // ---------------------------------------------------------------- queries
 
   static Uri sparqlUrl(String query) => Uri.https(
-        'query.wikidata.org',
-        '/sparql',
-        {'query': query, 'format': 'json'},
-      );
+    'query.wikidata.org',
+    '/sparql',
+    {'query': query, 'format': 'json'},
+  );
 
-  static Uri randomArticleUrl() =>
-      Uri.https('en.wikipedia.org', '/w/api.php', {
-        'action': 'query',
-        'format': 'json',
-        'formatversion': '2',
-        'generator': 'random',
-        'grnnamespace': '0',
-        'grnlimit': '1',
-        'prop': 'pageprops',
-        'ppprop': 'wikibase_item',
-      });
+  static Uri randomArticleUrl() => Uri.https('en.wikipedia.org', '/w/api.php', {
+    'action': 'query',
+    'format': 'json',
+    'formatversion': '2',
+    'generator': 'random',
+    'grnnamespace': '0',
+    'grnlimit': '1',
+    'prop': 'pageprops',
+    'ppprop': 'wikibase_item',
+  });
 
   /// The thousand most-read articles on one day.
   ///
@@ -224,7 +315,7 @@ class WikidataService {
     return Uri.https(
       'wikimedia.org',
       '/api/rest_v1/metrics/pageviews/top/en.wikipedia/all-access/'
-      '${day.year}/${two(day.month)}/${two(day.day)}',
+          '${day.year}/${two(day.month)}/${two(day.day)}',
     );
   }
 
@@ -240,12 +331,29 @@ class WikidataService {
         'format': 'json',
         'formatversion': '2',
         'titles': titles.join('|'),
-        'prop': 'pageprops|extracts',
+        'prop': 'pageprops|extracts|pageimages',
         'ppprop': 'wikibase_item',
+        'piprop': 'name',
         'exintro': '1',
         'explaintext': '1',
         'exlimit': '$introBatchSize',
       });
+
+  static Uri profileUrl(String qid) {
+    final values = profileProperties.map((pid) => 'wdt:$pid').join(' ');
+    return sparqlUrl('''
+SELECT DISTINCT ?property ?propertyLabel ?value ?valueLabel WHERE {
+  VALUES ?property { $values }
+  wd:$qid ?property ?value .
+  ?property rdfs:label ?propertyLabel .
+  FILTER(lang(?propertyLabel) = "en")
+  OPTIONAL {
+    ?value rdfs:label ?valueLabel .
+    FILTER(lang(?valueLabel) = "en")
+  }
+}
+LIMIT 80''');
+  }
 
   /// A random topic from the whole of English Wikipedia.
   ///
@@ -259,8 +367,10 @@ class WikidataService {
     if (pages is! List || pages.isEmpty) {
       throw const WikidataUnavailable('Wikipedia returned no random article.');
     }
-    final qid = ((pages.first as Map<String, dynamic>)['pageprops']
-        as Map<String, dynamic>?)?['wikibase_item'] as String?;
+    final qid =
+        ((pages.first as Map<String, dynamic>)['pageprops']
+                as Map<String, dynamic>?)?['wikibase_item']
+            as String?;
     if (qid == null || !_qid.hasMatch(qid)) {
       // Some articles have no Wikidata item; drawing again is cheaper than
       // reasoning about which ones.
@@ -279,8 +389,10 @@ class WikidataService {
         final qid = await _mostReadStartQid();
         if (qid != null) return qid;
       } on Object catch (error) {
-        debugPrint('Perihelion: most-read draw failed ($error); '
-            'falling back to a random article.');
+        debugPrint(
+          'Perihelion: most-read draw failed ($error); '
+          'falling back to a random article.',
+        );
         break;
       }
     }
@@ -301,15 +413,29 @@ class WikidataService {
       final raw = entry['article'];
       if (raw is! String) continue;
       final title = raw.replaceAll('_', ' ');
-      // The most-read list is dominated by the front page and project pages.
-      if (title == 'Main Page' || _namespacedTitle.hasMatch(title)) continue;
+      // The most-read list is dominated by the front page, project pages,
+      // lists, and ephemeral death/year digests.
+      if (title == 'Main Page' ||
+          title == 'Search' ||
+          _namespacedTitle.hasMatch(title) ||
+          _ephemeralTitle.hasMatch(title)) {
+        continue;
+      }
       titles.add(title);
+      if (titles.length >= mainstreamTopPool) break;
     }
     if (titles.isEmpty) return null;
 
-    titles.shuffle(_random);
+    // Weight toward the upper half of the pool so recognizable evergreen
+    // topics appear first while still varying across the top 250.
+    final upperCutoff = min(140, titles.length);
+    final upper = titles.sublist(0, upperCutoff)..shuffle(_random);
+    final lower = titles.sublist(upperCutoff)..shuffle(_random);
+    final pool = [...upper, ...lower];
+
     final passing = await _itemsWithParagraph(
-      titles.take(mainstreamCandidates).toList(growable: false),
+      pool.take(mainstreamCandidates).toList(growable: false),
+      preferIllustrated: true,
     );
     if (passing.isEmpty) return null;
     return passing[_random.nextInt(passing.length)];
@@ -325,8 +451,16 @@ class WikidataService {
   }
 
   /// Of [titles], the QIDs whose lead reaches [minIntroCharacters].
-  Future<List<String>> _itemsWithParagraph(List<String> titles) async {
+  ///
+  /// When [preferIllustrated] is true, articles that also carry a Wikipedia
+  /// lead `pageimage` are returned if any exist in the batch; otherwise all
+  /// paragraph-length items are returned so text-only topics still work.
+  Future<List<String>> _itemsWithParagraph(
+    List<String> titles, {
+    bool preferIllustrated = false,
+  }) async {
     final passing = <String>[];
+    final illustrated = <String>[];
     for (var i = 0; i < titles.length; i += introBatchSize) {
       final batch = titles.skip(i).take(introBatchSize).toList(growable: false);
       final json = _decode(await _get(articleIntrosUrl(batch)));
@@ -334,14 +468,23 @@ class WikidataService {
       if (pages is! List) continue;
       for (final page in pages) {
         if (page is! Map<String, dynamic>) continue;
-        final qid = (page['pageprops'] as Map<String, dynamic>?)?['wikibase_item'];
+        final qid =
+            (page['pageprops'] as Map<String, dynamic>?)?['wikibase_item'];
         if (qid is! String || !_qid.hasMatch(qid)) continue;
         final intro = (page['extract'] as String?)?.trim() ?? '';
+        final hasImage =
+            page['pageimage'] is String &&
+            (page['pageimage'] as String).trim().isNotEmpty;
+        _remember(_hasImage, qid, hasImage);
         final ok = intro.length >= minIntroCharacters;
         _remember(_hasParagraph, qid, ok);
-        if (ok) passing.add(qid);
+        if (ok) {
+          passing.add(qid);
+          if (hasImage) illustrated.add(qid);
+        }
       }
     }
+    if (preferIllustrated && illustrated.isNotEmpty) return illustrated;
     return passing;
   }
 
@@ -376,7 +519,7 @@ LIMIT 1''');
     return _qid.hasMatch(qid) ? qid : null;
   }
 
-  /// Label, description and category for one item.
+  /// Label, description, category and the optional Commons image for one item.
   Future<WikidataNode> node(String qid) async {
     _requireQid(qid);
     final cached = _nodeCache[qid];
@@ -387,11 +530,13 @@ LIMIT 1''');
     // Hathaway, labelled in Arabic, Czech, Greek, Hebrew and Korean but not
     // English — and without a fallback the app shows a bare Q-number and then
     // searches Wikipedia for it, which of course finds nothing.
-    final query = '''
-SELECT ?label ?description ?type ?article WHERE {
+    final query =
+        '''
+SELECT ?label ?description ?type ?article ?image WHERE {
   OPTIONAL { wd:$qid rdfs:label ?label . FILTER(lang(?label) = "en") }
   OPTIONAL { wd:$qid schema:description ?description . FILTER(lang(?description) = "en") }
   OPTIONAL { wd:$qid wdt:P31 ?type }
+  OPTIONAL { wd:$qid wdt:P18 ?image }
   OPTIONAL { ?sitelink schema:about wd:$qid ;
                        schema:isPartOf <https://en.wikipedia.org/> ;
                        schema:name ?article }
@@ -412,8 +557,10 @@ LIMIT 20''';
       return null;
     }
 
-    final label = firstOf('label') ?? firstOf('article') ?? qid;
+    final article = firstOf('article');
+    final label = firstOf('label') ?? article ?? qid;
     final description = firstOf('description') ?? '';
+    final imageFileName = extractCommonsFileName(firstOf('image'));
     final types = rows
         .map((r) => _value(r, 'type'))
         .whereType<String>()
@@ -425,9 +572,87 @@ LIMIT 20''';
       label: label,
       description: description,
       category: WikidataCategoryMap.forTypes(types),
+      imageFileName: imageFileName,
+      articleTitle: article,
     );
     _remember(_nodeCache, qid, result);
     return result;
+  }
+
+  /// Structured facts for the item reader, cached on disk as well as in
+  /// memory. The graph uses [node] for lightweight satellite draws; this
+  /// richer query only runs when a reader page is opened.
+  Future<WikidataProfile> profileFor(String qid) async {
+    _requireQid(qid);
+    await _ensureProfilesLoaded();
+    final cached = _profileCache[qid];
+    if (cached != null) return cached;
+
+    final json = _decode(await _get(profileUrl(qid)));
+    final rows =
+        ((json['results'] as Map<String, dynamic>?)?['bindings'] as List<dynamic>?)
+            ?.whereType<Map<String, dynamic>>()
+            .toList(growable: false);
+    if (rows == null) {
+      throw const WikidataUnavailable('Wikidata returned no profile facts.');
+    }
+
+    final facts = <WikidataFact>[];
+    final seen = <String>{};
+    for (final row in rows) {
+      final propertyId = _localName(_value(row, 'property') ?? '');
+      final propertyLabel = _value(row, 'propertyLabel');
+      final rawValue = _value(row, 'value');
+      if (!_pid.hasMatch(propertyId) ||
+          propertyLabel == null ||
+          rawValue == null ||
+          rawValue.isEmpty) {
+        continue;
+      }
+      final value = _value(row, 'valueLabel') ?? rawValue;
+      final key = '$propertyId|$value';
+      if (!seen.add(key)) continue;
+      facts.add(
+        WikidataFact(
+          propertyId: propertyId,
+          propertyLabel: propertyLabel,
+          value: value,
+          valueId: rawValue.startsWith('http') ? _localName(rawValue) : null,
+        ),
+      );
+    }
+    facts.sort((a, b) {
+      final group = WikidataProfile.groupFor(a.propertyId).index.compareTo(
+        WikidataProfile.groupFor(b.propertyId).index,
+      );
+      return group == 0
+          ? a.propertyLabel.compareTo(b.propertyLabel)
+          : group;
+    });
+
+    final profile = WikidataProfile(
+      qid: qid,
+      facts: List<WikidataFact>.unmodifiable(facts),
+    );
+    _profileCache[qid] = profile;
+    try {
+      await _profileStore.save(_profileCache);
+    } on Object {
+      // A storage failure must not turn a successfully fetched item into an
+      // unusable reader screen.
+    }
+    return profile;
+  }
+
+  Future<void> _ensureProfilesLoaded() async {
+    final running = _profileLoad;
+    if (running != null) {
+      await running;
+      return;
+    }
+    final load = _profileStore.load().then(_profileCache.addAll);
+    _profileLoad = load;
+    await load;
   }
 
   /// Every property with at least one statement joining [qid] to another
@@ -437,7 +662,8 @@ LIMIT 20''';
     final cached = _propertyCache[qid];
     if (cached != null) return cached;
 
-    final query = '''
+    final query =
+        '''
 SELECT DISTINCT ?pd ?dir WHERE {
   {
     SELECT DISTINCT ?pd ("out" AS ?dir) WHERE {
@@ -619,10 +845,9 @@ LIMIT 200''';
     final all = await propertiesFor(qid);
     if (all.isEmpty) return const [];
 
-    final preferred = all
-        .where((link) => !blockedProperties.contains(link.pid))
-        .toList()
-      ..shuffle(_random);
+    final preferred =
+        all.where((link) => !blockedProperties.contains(link.pid)).toList()
+          ..shuffle(_random);
 
     final chosen = <WikidataNeighbor>[];
     final taken = <String>{};
@@ -634,12 +859,14 @@ LIMIT 200''';
     // Each round widens the net: a fresh slice of properties, and a lower bar
     // for how widely known a neighbor has to be. The best-known candidates
     // therefore take seats first, and the obscure ones only fill what is left.
-    for (var round = 0;
-        round < maxRounds &&
-            round < notabilityTiers.length &&
-            chosen.length < seatCount &&
-            clock.elapsed < sampleBudget;
-        round++) {
+    for (
+      var round = 0;
+      round < maxRounds &&
+          round < notabilityTiers.length &&
+          chosen.length < seatCount &&
+          clock.elapsed < sampleBudget;
+      round++
+    ) {
       var slice = preferred
           .skip(round * propertiesSampled)
           .take(propertiesSampled)
@@ -686,7 +913,6 @@ LIMIT 200''';
     return chosen.take(seatCount).toList(growable: false);
   }
 
-
   Future<void> _fillFromSecondHop(
     WikidataNeighbor seed,
     String centerQid,
@@ -716,11 +942,13 @@ LIMIT 60''');
       if (chosen.length == seatCount) return;
       if (hop.node.qid == centerQid || taken.contains(hop.node.qid)) continue;
       taken.add(hop.node.qid);
-      chosen.add(WikidataNeighbor(
-        node: hop.node,
-        relation: 'via ${seed.node.label}',
-        incoming: false,
-      ));
+      chosen.add(
+        WikidataNeighbor(
+          node: hop.node,
+          relation: 'via ${seed.node.label}',
+          incoming: false,
+        ),
+      );
     }
   }
 
@@ -732,19 +960,24 @@ LIMIT 60''');
   }) async {
     if (links.isEmpty) return const [];
 
-    final fitted = _fitToUrl(links, (candidate) => _buildRowsQuery(
-          qid,
-          candidate,
-          requireArticle: requireArticle,
-          minSitelinks: minSitelinks,
-        ));
+    final fitted = _fitToUrl(
+      links,
+      (candidate) => _buildRowsQuery(
+        qid,
+        candidate,
+        requireArticle: requireArticle,
+        minSitelinks: minSitelinks,
+      ),
+    );
 
-    return _select(_buildRowsQuery(
-      qid,
-      fitted,
-      requireArticle: requireArticle,
-      minSitelinks: minSitelinks,
-    ));
+    return _select(
+      _buildRowsQuery(
+        qid,
+        fitted,
+        requireArticle: requireArticle,
+        minSitelinks: minSitelinks,
+      ),
+    );
   }
 
   String _buildRowsQuery(
@@ -753,24 +986,25 @@ LIMIT 60''');
     required bool requireArticle,
     required int minSitelinks,
   }) {
-    final blocks = links.map((link) {
-      final pattern = link.incoming
-          ? '?other wdt:${link.pid} wd:$qid .'
-          : 'wd:$qid wdt:${link.pid} ?other .';
-      final tag = '${link.pid}${link.incoming ? 'i' : 'o'}';
-      // schema:name carries the article title, which the paragraph check
-      // needs. It rides along on a join that already had to happen, so it
-      // costs nothing; resolving QIDs to titles afterwards would cost a
-      // whole extra round trip per round.
-      final article = requireArticle
-          ? '?sl$tag schema:about ?other ; '
-              'schema:isPartOf <https://en.wikipedia.org/> ; '
-              'schema:name ?article .'
-          : 'FILTER(isIRI(?other))';
-      final notable = minSitelinks > 0
-          ? '?other wikibase:sitelinks ?n$tag . FILTER(?n$tag >= $minSitelinks)'
-          : '';
-      return '''
+    final blocks = links
+        .map((link) {
+          final pattern = link.incoming
+              ? '?other wdt:${link.pid} wd:$qid .'
+              : 'wd:$qid wdt:${link.pid} ?other .';
+          final tag = '${link.pid}${link.incoming ? 'i' : 'o'}';
+          // schema:name carries the article title, which the paragraph check
+          // needs. It rides along on a join that already had to happen, so it
+          // costs nothing; resolving QIDs to titles afterwards would cost a
+          // whole extra round trip per round.
+          final article = requireArticle
+              ? '?sl$tag schema:about ?other ; '
+                    'schema:isPartOf <https://en.wikipedia.org/> ; '
+                    'schema:name ?article .'
+              : 'FILTER(isIRI(?other))';
+          final notable = minSitelinks > 0
+              ? '?other wikibase:sitelinks ?n$tag . FILTER(?n$tag >= $minSitelinks)'
+              : '';
+          return '''
   {
     SELECT ?pd ?dir ?other ?article WHERE {
       BIND(wdt:${link.pid} AS ?pd) BIND("${link.incoming ? 'in' : 'out'}" AS ?dir)
@@ -780,12 +1014,14 @@ LIMIT 60''');
     }
     LIMIT $candidatesPerProperty
   }''';
-    }).join('\n  UNION');
+        })
+        .join('\n  UNION');
 
     // Stated once over the whole result rather than inside each subquery.
     // Repeating it per property pushed the request URL past 9kB and the
     // endpoint answered 414, which in the app looked like a dead tap.
-    final internal = 'FILTER NOT EXISTS { ?other wdt:P31 ?internal . '
+    final internal =
+        'FILTER NOT EXISTS { ?other wdt:P31 ?internal . '
         'VALUES ?internal { '
         '${wikimediaInternalTypes.map((q) => 'wd:$q').join(' ')} } }';
 
@@ -836,16 +1072,20 @@ LIMIT 600''';
       } on Object catch (error) {
         // Losing the check is not worth losing the rosette over: fall through
         // and seat the candidates unfiltered.
-        debugPrint('Perihelion: intro check failed ($error); '
-            'seating satellites without it.');
+        debugPrint(
+          'Perihelion: intro check failed ($error); '
+          'seating satellites without it.',
+        );
         return rows;
       }
     }
 
-    final kept = rows.where((row) {
-      final qid = _localName(_value(row, 'other') ?? '');
-      return _hasParagraph[qid] ?? false;
-    }).toList(growable: false);
+    final kept = rows
+        .where((row) {
+          final qid = _localName(_value(row, 'other') ?? '');
+          return _hasParagraph[qid] ?? false;
+        })
+        .toList(growable: false);
     return kept;
   }
 
@@ -919,19 +1159,29 @@ LIMIT 600''';
     }
     if (candidates.isEmpty) return false;
 
-    final row = candidates[_random.nextInt(candidates.length)];
+    // Mildly prefer satellites known to carry an illustration when the
+    // property group offers both illustrated and unillustrated choices.
+    final illustrated = candidates
+        .where((row) => _hasImage[_localName(_value(row, 'other') ?? '')] == true)
+        .toList(growable: false);
+    final pool = illustrated.isNotEmpty ? illustrated : candidates;
+
+    final row = pool[_random.nextInt(pool.length)];
     final qid = _localName(_value(row, 'other')!);
     taken.add(qid);
-    chosen.add(WikidataNeighbor(
-      node: WikidataNode(
-        qid: qid,
-        label: _readableLabel(row, qid)!,
-        description: '',
-        category: WikidataCategoryMap.forTypes(types[qid] ?? const []),
+    chosen.add(
+      WikidataNeighbor(
+        node: WikidataNode(
+          qid: qid,
+          label: _readableLabel(row, qid)!,
+          description: '',
+          category: WikidataCategoryMap.forTypes(types[qid] ?? const []),
+          articleTitle: _value(row, 'article'),
+        ),
+        relation: _value(row, 'propLabel') ?? 'related to',
+        incoming: _value(row, 'dir') == 'in',
       ),
-      relation: _value(row, 'propLabel') ?? 'related to',
-      incoming: _value(row, 'dir') == 'in',
-    ));
+    );
     return true;
   }
 
@@ -974,7 +1224,8 @@ LIMIT 600''';
     final body = await _get(sparqlUrl(query));
     final json = _decode(body);
     final bindings =
-        (json['results'] as Map<String, dynamic>?)?['bindings'] as List<dynamic>?;
+        (json['results'] as Map<String, dynamic>?)?['bindings']
+            as List<dynamic>?;
     if (bindings == null) {
       throw const WikidataUnavailable('Wikidata returned no results block.');
     }
@@ -1014,8 +1265,10 @@ LIMIT 600''';
         ..set(HttpHeaders.acceptHeader, 'application/sparql-results+json');
       final response = await request.close();
       if (response.statusCode != HttpStatus.ok) {
-        throw HttpException('Wikidata responded ${response.statusCode}',
-            uri: url);
+        throw HttpException(
+          'Wikidata responded ${response.statusCode}',
+          uri: url,
+        );
       }
       return await response.transform(utf8.decoder).join();
     } finally {

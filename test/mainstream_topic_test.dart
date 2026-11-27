@@ -61,20 +61,58 @@ void main() {
       expect(await service.mainstreamStartQid(), 'Q2');
     });
 
-    test('ignores the front page and project pages', () async {
+    test('ignores the front page, project pages, and ephemeral lists/years',
+        () async {
       String? asked;
       final service = WikidataService(
         random: Random(2),
         fetcher: (url) async {
           if (url.host == 'wikimedia.org') {
-            return _mostRead(['Main_Page', 'Wikipedia:About', 'Q7']);
+            return _mostRead([
+              'Main_Page',
+              'Wikipedia:About',
+              'Deaths_in_2024',
+              'List_of_tallest_buildings',
+              '2023–24_Premier_League',
+              'Apollo_11',
+            ]);
           }
           asked = url.queryParameters['titles']!;
-          return _intros({'Q7': 900});
+          return _intros({'Q43653': 900});
         },
       );
-      expect(await service.mainstreamStartQid(), 'Q7');
-      expect(asked, 'Q7');
+      expect(await service.mainstreamStartQid(), 'Q43653');
+      expect(asked, 'Apollo 11');
+    });
+
+    test('prefers illustrated starting topics when available in batch',
+        () async {
+      final service = WikidataService(
+        random: Random(4),
+        fetcher: (url) async {
+          if (url.host == 'wikimedia.org') {
+            return _mostRead(['Plain_Topic', 'Illustrated_Topic']);
+          }
+          return jsonEncode({
+            'query': {
+              'pages': [
+                {
+                  'title': 'Plain Topic',
+                  'pageprops': {'wikibase_item': 'Q10'},
+                  'extract': 'x' * 600,
+                },
+                {
+                  'title': 'Illustrated Topic',
+                  'pageprops': {'wikibase_item': 'Q20'},
+                  'pageimage': 'Hero.jpg',
+                  'extract': 'x' * 600,
+                },
+              ],
+            },
+          });
+        },
+      );
+      expect(await service.mainstreamStartQid(), 'Q20');
     });
 
     test('falls back to a random article when most-read is unreachable',

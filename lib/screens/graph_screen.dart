@@ -12,11 +12,14 @@ import '../painters/instrument_painter.dart';
 import '../services/traversal_session.dart';
 import '../services/wikidata_service.dart';
 import '../services/wikipedia_service.dart';
+import '../services/wikimedia_image_service.dart';
+import '../services/traversal_archive.dart';
 import '../theme/hud_palette.dart';
 import '../widgets/hud_readout.dart';
 import '../widgets/new_topic_sheet.dart';
 import '../widgets/node_circle.dart';
 import 'node_detail_screen.dart';
+import 'trail_screen.dart';
 
 /// A node resolved to a point on screen for one frame.
 class _Placement {
@@ -37,16 +40,17 @@ class _Placement {
   final WikidataNeighbor? neighbor;
 }
 
-
 class GraphScreen extends StatefulWidget {
   const GraphScreen({
     super.key,
     required this.wikidata,
     required this.wikipediaService,
+    required this.wikimediaImageService,
   });
 
   final WikidataService wikidata;
   final WikipediaService wikipediaService;
+  final WikimediaImageService wikimediaImageService;
 
   @override
   State<GraphScreen> createState() => _GraphScreenState();
@@ -80,11 +84,14 @@ class _GraphScreenState extends State<GraphScreen>
   @override
   void initState() {
     super.initState();
-    _session = TraversalSession(service: widget.wikidata);
+    _session = TraversalSession(
+      service: widget.wikidata,
+      archiveStore: LocalTraversalArchiveStore(),
+    );
     _controller = AnimationController(vsync: this, duration: _transition)
       ..addStatusListener(_onStatus);
     widget.wikidata.cacheRevision.addListener(_onCacheChanged);
-    _load(() => _session.start());
+    _load(() => _session.resumeOrStart());
   }
 
   void _onStatus(AnimationStatus status) {
@@ -96,8 +103,7 @@ class _GraphScreenState extends State<GraphScreen>
     }
   }
 
-  void _planTransition() =>
-      _plan = RosetteTransition.between(_from, _to);
+  void _planTransition() => _plan = RosetteTransition.between(_from, _to);
 
   void _onCacheChanged() {
     if (mounted) setState(() {});
@@ -183,35 +189,48 @@ class _GraphScreenState extends State<GraphScreen>
 
     switch (choice) {
       case RandomTopic():
-        await _load(
-          () => _session.start(),
-          working: 'FINDING A NEW TOPIC',
-        );
+        await _load(() => _session.start(), working: 'FINDING A NEW TOPIC');
       case NamedTopic(:final phrase):
-        await _load(
-          () async {
-            final qid = await widget.wikidata.findTopic(phrase);
-            if (qid == null) {
-              throw WikidataUnavailable('Nothing on Wikipedia matches "$phrase".');
-            }
-            await _session.startAt(qid);
-          },
-          working: 'FINDING ${phrase.toUpperCase()}',
-        );
+        await _load(() async {
+          final qid = await widget.wikidata.findTopic(phrase);
+          if (qid == null) {
+            throw WikidataUnavailable(
+              'Nothing on Wikipedia matches "$phrase".',
+            );
+          }
+          await _session.startAt(qid);
+        }, working: 'FINDING ${phrase.toUpperCase()}');
     }
   }
 
-  void _openDetail() {
+  Future<void> _openDetail() async {
     final current = _to;
     if (_inFlight || _busy || current == null) return;
-    Navigator.of(context).push(
+    final targetQid = await Navigator.of(context).push<String?>(
       NodeDetailScreen.route(
         node: current.center,
         degree: current.degree,
         neighbors: current.occupied.toList(growable: false),
+        wikidataService: widget.wikidata,
         wikipediaService: widget.wikipediaService,
+        wikimediaImageService: widget.wikimediaImageService,
       ),
     );
+    if (!mounted || targetQid == null) return;
+    _recenterOn(targetQid);
+  }
+
+  Future<void> _openTrail() async {
+    if (_inFlight || _busy) return;
+    final id = await Navigator.of(context).push<String?>(
+      TrailScreen.route(
+        roots: _session.trailRoots,
+        entries: _session.trailEntries,
+        currentId: _session.currentTrailId,
+      ),
+    );
+    if (!mounted || id == null || id == _session.currentTrailId) return;
+    await _load(() => _session.restore(id));
   }
 
   double _arriveOpacity(double t) =>
@@ -232,32 +251,38 @@ class _GraphScreenState extends State<GraphScreen>
       final a = step.from;
       final b = step.to;
       if (a != null && b != null) {
-        placements.add(_Placement(
-          node: step.node,
-          position: Offset.lerp(at(a), at(b), t)!,
-          radius: _lerp(radius(a), radius(b), t),
-          opacity: 1,
-          isCenter: (t < 0.5 ? a : b) == RosetteTransition.centerSeat,
-          neighbor: step.neighbor,
-        ));
+        placements.add(
+          _Placement(
+            node: step.node,
+            position: Offset.lerp(at(a), at(b), t)!,
+            radius: _lerp(radius(a), radius(b), t),
+            opacity: 1,
+            isCenter: (t < 0.5 ? a : b) == RosetteTransition.centerSeat,
+            neighbor: step.neighbor,
+          ),
+        );
       } else if (b != null) {
-        placements.add(_Placement(
-          node: step.node,
-          position: at(b),
-          radius: radius(b),
-          opacity: _arriveOpacity(t),
-          isCenter: b == RosetteTransition.centerSeat,
-          neighbor: step.neighbor,
-        ));
+        placements.add(
+          _Placement(
+            node: step.node,
+            position: at(b),
+            radius: radius(b),
+            opacity: _arriveOpacity(t),
+            isCenter: b == RosetteTransition.centerSeat,
+            neighbor: step.neighbor,
+          ),
+        );
       } else if (a != null) {
-        placements.add(_Placement(
-          node: step.node,
-          position: at(a),
-          radius: radius(a),
-          opacity: _departOpacity(t),
-          isCenter: a == RosetteTransition.centerSeat,
-          neighbor: step.neighbor,
-        ));
+        placements.add(
+          _Placement(
+            node: step.node,
+            position: at(a),
+            radius: radius(a),
+            opacity: _departOpacity(t),
+            isCenter: a == RosetteTransition.centerSeat,
+            neighbor: step.neighbor,
+          ),
+        );
       }
     }
     return placements;
@@ -306,6 +331,8 @@ class _GraphScreenState extends State<GraphScreen>
               _TopBar(
                 canGoBack: _session.canGoBack && !_busy,
                 onBack: _stepBack,
+                onTrail: _busy ? null : _openTrail,
+                trailCount: _session.trailEntries.length,
                 onReroll: _busy ? null : _reroll,
                 topicReady: widget.wikidata.hasWarmRandomTopic,
               ),
@@ -491,9 +518,8 @@ class _Booting extends StatelessWidget {
   const _Booting();
 
   @override
-  Widget build(BuildContext context) => Center(
-        child: Text('FINDING A TOPIC', style: HudPalette.telemetry),
-      );
+  Widget build(BuildContext context) =>
+      Center(child: Text('FINDING A TOPIC', style: HudPalette.telemetry));
 }
 
 /// Shown while relocating: a moving bar and what is being looked for.
@@ -551,11 +577,13 @@ class _WorkingState extends State<_Working>
                         child: Container(
                           width: 64,
                           decoration: BoxDecoration(
-                            gradient: LinearGradient(colors: [
-                              HudPalette.aqua.withValues(alpha: 0),
-                              HudPalette.aqua.withValues(alpha: 0.9),
-                              HudPalette.aqua.withValues(alpha: 0),
-                            ]),
+                            gradient: LinearGradient(
+                              colors: [
+                                HudPalette.aqua.withValues(alpha: 0),
+                                HudPalette.aqua.withValues(alpha: 0.9),
+                                HudPalette.aqua.withValues(alpha: 0),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -606,12 +634,15 @@ class _Failure extends StatelessWidget {
             GestureDetector(
               onTap: onRetry,
               child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
-                  border:
-                      Border.all(color: HudPalette.aqua.withValues(alpha: 0.35)),
+                  border: Border.all(
+                    color: HudPalette.aqua.withValues(alpha: 0.35),
+                  ),
                 ),
                 child: Text(
                   'TRY ANOTHER TOPIC',
@@ -630,13 +661,18 @@ class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.canGoBack,
     required this.onBack,
+    required this.onTrail,
+    required this.trailCount,
     required this.onReroll,
     required this.topicReady,
   });
 
   final bool canGoBack;
   final VoidCallback onBack;
+  final VoidCallback? onTrail;
+  final int trailCount;
   final VoidCallback? onReroll;
+
   /// Whether a topic is already drawn and waiting behind "new topic".
   final bool topicReady;
 
@@ -662,6 +698,17 @@ class _TopBar extends StatelessWidget {
               ),
             ),
           const Spacer(),
+          _BarButton(
+            onTap: onTrail,
+            child: Text(
+              'TRAIL ${trailCount.toString().padLeft(2, '0')}',
+              style: HudPalette.telemetry.copyWith(
+                color: onTrail == null
+                    ? HudPalette.aquaDim.withValues(alpha: 0.4)
+                    : HudPalette.aquaDim,
+              ),
+            ),
+          ),
           _BarButton(
             onTap: onReroll,
             child: Row(
@@ -697,19 +744,16 @@ class _ReadyDot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-        width: 4,
-        height: 4,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: HudPalette.aqua.withValues(alpha: 0.85),
-          boxShadow: [
-            BoxShadow(
-              color: HudPalette.aqua.withValues(alpha: 0.6),
-              blurRadius: 4,
-            ),
-          ],
-        ),
-      );
+    width: 4,
+    height: 4,
+    decoration: BoxDecoration(
+      shape: BoxShape.circle,
+      color: HudPalette.aqua.withValues(alpha: 0.85),
+      boxShadow: [
+        BoxShadow(color: HudPalette.aqua.withValues(alpha: 0.6), blurRadius: 4),
+      ],
+    ),
+  );
 }
 
 /// Places the readiness dot at the top of a satellite, on its ring.

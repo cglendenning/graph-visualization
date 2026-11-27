@@ -14,7 +14,7 @@
 	<key>signingStyle</key>
 	<string>manual</string>
 	<key>signingCertificate</key>
-	<string>Apple Distribution</string>
+	<string>66F1F59CE546829AA563FE01BF325E9BC197584A</string>
 	<key>provisioningProfiles</key>
 	<dict>
 		<key>com.craigglendenning.perihelion</key>

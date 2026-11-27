@@ -7,6 +7,8 @@ class WikidataNode {
     required this.label,
     required this.description,
     required this.category,
+    this.imageFileName,
+    this.articleTitle,
   });
 
   /// Wikidata item id, e.g. `Q1741`.
@@ -20,9 +22,49 @@ class WikidataNode {
 
   final NodeCategory category;
 
-  /// The English Wikipedia article title, which for a linked item is the
-  /// label. Used to fetch the detail-screen extract.
-  String get wikipediaTitle => label;
+  /// The Wikimedia Commons file named by Wikidata's P18 property, when one
+  /// exists. The file itself is resolved separately so its per-file license
+  /// metadata can travel with the image in the reader.
+  final String? imageFileName;
+
+  /// Canonical English Wikipedia article title when known from sitelinks.
+  final String? articleTitle;
+
+  /// The English Wikipedia article title, preferring the canonical sitelink
+  /// title when present and falling back to [label].
+  String get wikipediaTitle =>
+      (articleTitle != null && articleTitle!.isNotEmpty)
+          ? articleTitle!
+          : label;
+
+  Map<String, dynamic> toJson() => {
+    'qid': qid,
+    'label': label,
+    'description': description,
+    'category': category.id,
+    if (imageFileName != null) 'imageFileName': imageFileName,
+    if (articleTitle != null) 'articleTitle': articleTitle,
+  };
+
+  factory WikidataNode.fromJson(Map<String, dynamic> json) {
+    final categoryName = json['category'] as String?;
+    final category = _categoryOrConcept(categoryName);
+    return WikidataNode(
+      qid: json['qid'] as String,
+      label: json['label'] as String,
+      description: json['description'] as String? ?? '',
+      category: category,
+      imageFileName: json['imageFileName'] as String?,
+      articleTitle: json['articleTitle'] as String?,
+    );
+  }
+
+  static NodeCategory _categoryOrConcept(String? id) {
+    for (final category in NodeCategory.values) {
+      if (category.id == id || category.name == id) return category;
+    }
+    return NodeCategory.concept;
+  }
 }
 
 /// A neighbor reached from the current center by one Wikidata statement.
@@ -42,10 +84,23 @@ class WikidataNeighbor {
   /// center, which is how most of the interesting edges are stored.
   final bool incoming;
 
-
   /// Reads with the center as the subject.
   String get phrasing => incoming ? '$relation of' : relation;
 
+  Map<String, dynamic> toJson() => {
+    'node': node.toJson(),
+    'relation': relation,
+    'incoming': incoming,
+  };
+
+  factory WikidataNeighbor.fromJson(Map<String, dynamic> json) =>
+      WikidataNeighbor(
+        node: WikidataNode.fromJson(
+          (json['node'] as Map<dynamic, dynamic>).cast<String, dynamic>(),
+        ),
+        relation: json['relation'] as String,
+        incoming: json['incoming'] as bool? ?? false,
+      );
 }
 
 /// A property that has at least one statement in the given direction.

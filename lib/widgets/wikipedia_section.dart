@@ -96,38 +96,178 @@ class _Loaded extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final passages = _readerPassages(extract.text);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          extract.text,
-          style: const TextStyle(
-            fontSize: 15,
-            height: 1.62,
-            color: Color(0xFFB9CBD6),
-          ),
-        ),
-        const SizedBox(height: 16),
-        // Required attribution: the source, and the license it carries.
-        Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            _Link(
-              label: extract.attribution,
-              hue: hue,
-              onTap: () => onOpen(extract.articleUrl),
+            Expanded(
+              child: Text(
+                'FIELD NOTES',
+                style: HudPalette.telemetry.copyWith(
+                  color: hue,
+                  letterSpacing: 2.2,
+                ),
+              ),
             ),
-            Text('  ·  ', style: HudPalette.relation),
-            _Link(
-              label: WikipediaExtract.licenseName,
-              hue: hue,
-              onTap: () => onOpen(WikipediaExtract.licenseUrl),
+            Text(
+              'WIKIPEDIA · LIVE',
+              style: HudPalette.relation.copyWith(
+                color: HudPalette.aquaDim,
+                letterSpacing: 1.1,
+              ),
             ),
           ],
+        ),
+        const SizedBox(height: 13),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.fromLTRB(16, 17, 16, 17),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: hue.withValues(alpha: 0.17)),
+            color: HudPalette.deepField.withValues(alpha: 0.58),
+            boxShadow: [
+              BoxShadow(color: hue.withValues(alpha: 0.07), blurRadius: 24),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var index = 0; index < passages.length; index++) ...[
+                _ExtractBlock(
+                  heading: index == 0 ? 'THE OPENING' : 'THE THREAD CONTINUES',
+                  text: passages[index],
+                  hue: hue,
+                ),
+                if (index != passages.length - 1)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: _GlowRule(hue: hue),
+                  ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        // Required attribution: the source, and the license it carries.
+        Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(color: hue.withValues(alpha: 0.42), width: 2),
+            ),
+          ),
+          child: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 7,
+            runSpacing: 5,
+            children: [
+              _Link(
+                label: extract.attribution,
+                hue: hue,
+                onTap: () => onOpen(extract.articleUrl),
+              ),
+              Text('·', style: HudPalette.relation),
+              _Link(
+                label: WikipediaExtract.licenseName,
+                hue: hue,
+                onTap: () => onOpen(WikipediaExtract.licenseUrl),
+              ),
+            ],
+          ),
         ),
       ],
     );
   }
+}
+
+/// Wikipedia's plaintext extract often has no blank lines at all. Split a
+/// single lead into sentence-sized passages for scanability while preserving
+/// every word and its original order for the CC BY-SA display.
+List<String> _readerPassages(String text) {
+  final paragraphs = text
+      .split(RegExp(r'\n\s*\n'))
+      .map((paragraph) => paragraph.trim())
+      .where((paragraph) => paragraph.isNotEmpty)
+      .toList(growable: false);
+  if (paragraphs.length > 1) return paragraphs;
+
+  final sentences = text
+      .trim()
+      .split(RegExp(r'(?<=[.!?])\s+'))
+      .where((sentence) => sentence.trim().isNotEmpty)
+      .toList(growable: false);
+  if (sentences.length < 3) return paragraphs;
+
+  final passages = <String>[];
+  for (var i = 0; i < sentences.length; i += 2) {
+    passages.add(
+      sentences
+          .skip(i)
+          .take(2)
+          .join(' ')
+          .trim(),
+    );
+  }
+  return passages;
+}
+
+class _ExtractBlock extends StatelessWidget {
+  const _ExtractBlock({
+    required this.heading,
+    required this.text,
+    required this.hue,
+  });
+
+  final String heading;
+  final String text;
+  final Color hue;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        heading,
+        style: HudPalette.relation.copyWith(
+          color: hue.withValues(alpha: 0.9),
+          letterSpacing: 1.8,
+        ),
+      ),
+      const SizedBox(height: 8),
+      Text(
+        text,
+        style: const TextStyle(
+          fontSize: 15,
+          height: 1.62,
+          color: Color(0xFFB9CBD6),
+        ),
+      ),
+    ],
+  );
+}
+
+class _GlowRule extends StatelessWidget {
+  const _GlowRule({required this.hue});
+
+  final Color hue;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    height: 1,
+    decoration: BoxDecoration(
+      gradient: LinearGradient(
+        colors: [
+          hue.withValues(alpha: 0),
+          hue.withValues(alpha: 0.24),
+          hue.withValues(alpha: 0),
+        ],
+      ),
+    ),
+  );
 }
 
 class _Link extends StatelessWidget {

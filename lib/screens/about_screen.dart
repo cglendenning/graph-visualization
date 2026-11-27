@@ -60,14 +60,31 @@ class AboutScreen extends StatelessWidget {
                       'different set of properties and returning to a topic '
                       'will not repeat what you saw before.',
                     ),
+                    const SizedBox(height: 12),
+                    const _Body(
+                      'Your exploration trail is stored locally on this device. '
+                      'It keeps the exact rosettes and branches you have seen '
+                      'so you can return to any earlier screen. Item facts, '
+                      'article extracts and image metadata are cached locally '
+                      'as well. It is never uploaded or synced.',
+                    ),
                     const SizedBox(height: 26),
                     const _Label('ARTICLE SUMMARIES'),
                     const SizedBox(height: 12),
                     _Body(
                       'Summaries are not bundled with this app. When you open '
                       'a node, the opening section of the matching English '
-                      'Wikipedia article is fetched and shown verbatim, '
-                      'credited to that article and to its license.',
+                      'Wikipedia article is fetched and shown verbatim in '
+                      'short reading passages, credited to that article and '
+                      'to its license.',
+                    ),
+                    const SizedBox(height: 12),
+                    const _Body(
+                      'When a topic carries open-licensed photography, audio '
+                      'recordings, spoken articles, or archival video on '
+                      'Wikimedia Commons, each item is streamed live with its '
+                      'creator, file page, and license shown alongside it. '
+                      'Files without usable license metadata are not displayed.',
                     ),
                     const SizedBox(height: 12),
                     _Body(
@@ -75,6 +92,16 @@ class AboutScreen extends StatelessWidget {
                       '${WikipediaExtract.licenseName}. Opening a node sends a '
                       'request to Wikipedia; nothing else leaves the device, '
                       'and the app collects nothing.',
+                    ),
+                    const SizedBox(height: 26),
+                    const _Label('STRUCTURED ITEM FACTS'),
+                    const SizedBox(height: 12),
+                    const _Body(
+                      'The item reader groups selected Wikidata statements by '
+                      'meaning — identity, time and place, work, recognition '
+                      'and context — rather than presenting a raw property dump. '
+                      'Wikidata data is released under the CC0 1.0 public domain '
+                      'dedication.',
                     ),
                     const SizedBox(height: 26),
                     const _Label('SOFTWARE'),
@@ -124,8 +151,11 @@ class _BackBar extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(CupertinoIcons.chevron_left,
-                    size: 16, color: HudPalette.aquaDim),
+                Icon(
+                  CupertinoIcons.chevron_left,
+                  size: 16,
+                  color: HudPalette.aquaDim,
+                ),
                 SizedBox(width: 5),
                 Text('BACK', style: HudPalette.telemetry),
               ],
@@ -154,13 +184,9 @@ class _Body extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Text(
-        text,
-        style: const TextStyle(
-          fontSize: 14,
-          height: 1.6,
-          color: Color(0xFFB9CBD6),
-        ),
-      );
+    text,
+    style: const TextStyle(fontSize: 14, height: 1.6, color: Color(0xFFB9CBD6)),
+  );
 }
 
 class _Action extends StatelessWidget {

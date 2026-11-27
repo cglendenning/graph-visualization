@@ -56,8 +56,11 @@ No account. No advertising. No analytics. Nothing about you is collected or stor
 
 Perihelion needs an internet connection, because the graph is the whole of Wikidata rather than a copy in your pocket."""
 
-RELEASE_NOTES = ("First release. Explore Wikipedia as a graph: a topic at the center, "
-                 "six connections around it, tap to travel.")
+RELEASE_NOTES = (
+    "Multi-modal editorial reader with open-licensed Wikimedia Commons photos, "
+    "inline audio and archival video clips, richer Wikipedia article sections, "
+    "a branching knowledge-map trail, and more recognizable mainstream topics."
+)
 
 
 def token():
@@ -184,8 +187,12 @@ def main():
                      tok, raw=p.read_bytes(), content_type="image/png")
                 print(f"  {kind}: {p.name}")
 
-    call("POST", f"{API}/applications/{PKG}/edits/{eid}:commit", tok, body={})
-    print("  edit committed")
+    # Google now rejects API commits that implicitly submit the edit for
+    # review. Commit it as not-yet-sent, then send the release from Play
+    # Console once the policy issue has been reviewed.
+    call("POST", f"{API}/applications/{PKG}/edits/{eid}:commit"
+         "?changesNotSentForReview=true", tok, body={})
+    print("  edit committed (send for review in Play Console)")
 
 
 if __name__ == "__main__":

@@ -1,39 +1,10 @@
 import '../models/rosette_layout.dart';
+import '../models/rosette_state.dart';
 import '../models/wikidata_node.dart';
+import 'traversal_archive.dart';
 import 'wikidata_service.dart';
 
-/// One rendered rosette: a center and its six seated satellites.
-class RosetteState {
-  const RosetteState({
-    required this.center,
-    required this.seats,
-    required this.depth,
-    required this.degree,
-  });
-
-  final WikidataNode center;
-
-  /// Length six, indexed by seat. Entries are null when Wikidata had fewer
-  /// usable statements than there are seats.
-  final List<WikidataNeighbor?> seats;
-
-  /// Jumps made since launch. Drives the sweep arc.
-  final int depth;
-
-  /// How many distinct properties join this item to others. Stands in for
-  /// how connected the topic is, and drives the center tick ring.
-  final int degree;
-
-  int? seatOf(String qid) {
-    for (var i = 0; i < seats.length; i++) {
-      if (seats[i]?.node.qid == qid) return i;
-    }
-    return null;
-  }
-
-  Iterable<WikidataNeighbor> get occupied =>
-      seats.whereType<WikidataNeighbor>();
-}
+export '../models/rosette_state.dart';
 
 /// One node's part in a transition between two rosettes.
 class TransitionStep {
@@ -55,7 +26,8 @@ class TransitionStep {
   final WikidataNeighbor? neighbor;
 
   bool get isCenter =>
-      from == RosetteTransition.centerSeat || to == RosetteTransition.centerSeat;
+      from == RosetteTransition.centerSeat ||
+      to == RosetteTransition.centerSeat;
 }
 
 /// Works out who moves where between two rosettes.
@@ -75,12 +47,14 @@ class RosetteTransition {
 
     void add(WikidataNode node, WikidataNeighbor? neighbor) {
       if (!seen.add(node.qid)) return;
-      steps.add(TransitionStep(
-        node: node,
-        from: seatIn(from, node.qid),
-        to: seatIn(to, node.qid),
-        neighbor: neighbor,
-      ));
+      steps.add(
+        TransitionStep(
+          node: node,
+          from: seatIn(from, node.qid),
+          to: seatIn(to, node.qid),
+          neighbor: neighbor,
+        ),
+      );
     }
 
     for (final state in [to, from]) {
@@ -116,14 +90,23 @@ class RosetteTransition {
 /// satellites — which is a new screen wearing an old center, not a way back.
 /// Keeping the states makes stepping back exact, and free: no network at all.
 ///
-/// The trail is dropped whenever a new topic is chosen, since nothing behind
-/// it is reachable any more.
+/// Choosing a new topic creates another root while preserving everything
+/// already explored on this device.
+// ignore_for_file: prefer_initializing_formals
 class TraversalSession {
-  // ignore: prefer_initializing_formals — named parameters cannot be private.
-  TraversalSession({required WikidataService service}) : _service = service;
+  TraversalSession({
+    required WikidataService service,
+    TraversalArchiveStore? archiveStore,
+  }) : _service = service,
+       _archiveStore = archiveStore;
 
   final WikidataService _service;
+  final TraversalArchiveStore? _archiveStore;
   final List<RosetteState> _history = <RosetteState>[];
+  final List<String> _historyIds = <String>[];
+
+  TraversalArchive _archive = TraversalArchive();
+  bool _archiveLoaded = false;
 
   RosetteState? _rosette;
 
@@ -138,8 +121,33 @@ class TraversalSession {
 
   bool get canGoBack => _history.isNotEmpty;
 
-  String? get previousQid =>
-      _history.isEmpty ? null : _history.last.center.qid;
+  String? get previousQid => _history.isEmpty ? null : _history.last.center.qid;
+
+  String? get currentTrailId => _archive.currentId;
+
+  List<TrailEntry> get trailRoots => List<TrailEntry>.unmodifiable([
+    for (final id in _archive.roots)
+      if (_archive.entries[id] case final entry) entry,
+  ]);
+
+  Map<String, TrailEntry> get trailEntries =>
+      Map<String, TrailEntry>.unmodifiable(_archive.entries);
+
+  TrailEntry? trailEntry(String id) => _archive.entries[id];
+
+  /// Resumes the last exact rosette saved on this device, or creates the
+  /// first root when the archive is empty.
+  Future<void> resumeOrStart() async {
+    await _ensureArchiveLoaded();
+    final id = _archive.currentId;
+    final entry = id == null ? null : _archive.entries[id];
+    if (entry == null) {
+      await start();
+      return;
+    }
+    _rosette = entry.rosette;
+    _restoreAncestors(entry);
+  }
 
   /// How many random topics to try before settling for the best of them.
   ///
@@ -154,12 +162,15 @@ class TraversalSession {
   /// Lands on a random topic drawn from the whole of Wikipedia, preferring
   /// one connected enough to fill every seat.
   Future<void> start() async {
+    await _ensureArchiveLoaded();
     // A topic warmed while the user was reading is already vetted and drawn,
     // which turns "new topic" from several seconds into none.
     final warm = _service.takeWarmRandomQid();
     if (warm != null) {
-      _history.clear();
-      _rosette = await _build(warm, arrivedFrom: null);
+      // The warmed path must enter the same durable root flow as a cold
+      // random draw. Otherwise the screen appears, but never becomes part of
+      // the permanent map.
+      await _beginRoot(await _build(warm, arrivedFrom: null));
       return;
     }
 
@@ -177,8 +188,7 @@ class TraversalSession {
         best = candidate;
       }
     }
-    _history.clear();
-    _rosette = best;
+    await _beginRoot(best!);
   }
 
   /// Opens directly on [qid], clearing any trail behind it.
@@ -186,25 +196,61 @@ class TraversalSession {
   /// Used when the reader names a topic, so they land on that topic rather
   /// than somewhere merely near it.
   Future<void> startAt(String qid) async {
-    _history.clear();
-    _rosette = await _build(qid, arrivedFrom: null);
+    await _ensureArchiveLoaded();
+    await _beginRoot(await _build(qid, arrivedFrom: null));
   }
 
   /// Re-centers on a satellite, keeping a way back to where the user was.
   Future<void> jumpTo(String qid) async {
+    await _ensureArchiveLoaded();
     final leaving = _rosette;
     if (leaving == null) return;
     final seat = leaving.seatOf(qid);
     if (seat == null) {
       throw ArgumentError('$qid is not currently on screen');
     }
+    final parentId = _archive.currentId;
+    final existing = parentId == null
+        ? null
+        : _archive.entries[parentId]?.children
+              .map((id) => _archive.entries[id])
+              .whereType<TrailEntry>()
+              .where((entry) => entry.rosette.center.qid == qid)
+              .firstOrNull;
+
+    if (existing != null) {
+      _history.add(leaving);
+      if (parentId != null) _historyIds.add(parentId);
+      _rosette = existing.rosette;
+      _archive.currentId = existing.id;
+      await _saveArchive();
+      return;
+    }
+
     final back = _returnLink(leaving, seat);
-    _history.add(leaving);
-    _rosette = await _build(
+    final next = await _build(
       qid,
       arrivedFrom: back,
       returnSeat: RosetteLayout.oppositeSeat(seat),
     );
+    _history.add(leaving);
+    if (parentId != null) _historyIds.add(parentId);
+    final id = _freshId();
+    final entry = TrailEntry(
+      id: id,
+      parentId: parentId,
+      rosette: next,
+      createdAt: DateTime.now().toUtc(),
+    );
+    _archive.entries[id] = entry;
+    if (parentId == null) {
+      _archive.roots.add(id);
+    } else {
+      _archive.entries[parentId]?.children.add(id);
+    }
+    _archive.currentId = id;
+    _rosette = next;
+    await _saveArchive();
   }
 
   /// Steps back one jump, restoring that screen exactly as it was.
@@ -214,6 +260,21 @@ class TraversalSession {
   Future<void> goBack() async {
     if (_history.isEmpty) return;
     _rosette = _history.removeLast();
+    if (_historyIds.isNotEmpty) {
+      _archive.currentId = _historyIds.removeLast();
+      await _saveArchive();
+    }
+  }
+
+  /// Jumps to a saved point in the exploration tree and rebuilds the
+  /// immediate back path from its ancestors.
+  Future<void> restore(String id) async {
+    await _ensureArchiveLoaded();
+    final entry = _archive.entries[id];
+    if (entry == null) return;
+    _rosette = entry.rosette;
+    _restoreAncestors(entry);
+    await _saveArchive();
   }
 
   /// The edge that leads back, phrased from the new center's point of view.
@@ -261,5 +322,61 @@ class TraversalSession {
       depth: _history.length,
       degree: properties.length,
     );
+  }
+
+  Future<void> _beginRoot(RosetteState state) async {
+    _history.clear();
+    _historyIds.clear();
+    _rosette = state;
+    final id = _freshId();
+    _archive.entries[id] = TrailEntry(
+      id: id,
+      parentId: null,
+      rosette: state,
+      createdAt: DateTime.now().toUtc(),
+    );
+    _archive.roots.add(id);
+    _archive.currentId = id;
+    await _saveArchive();
+  }
+
+  void _restoreAncestors(TrailEntry entry) {
+    _history.clear();
+    _historyIds.clear();
+    final ancestors = <TrailEntry>[];
+    var parentId = entry.parentId;
+    while (parentId != null) {
+      final parent = _archive.entries[parentId];
+      if (parent == null) break;
+      ancestors.add(parent);
+      parentId = parent.parentId;
+    }
+    for (final ancestor in ancestors.reversed) {
+      _history.add(ancestor.rosette);
+      _historyIds.add(ancestor.id);
+    }
+    _archive.currentId = entry.id;
+  }
+
+  Future<void> _ensureArchiveLoaded() async {
+    if (_archiveLoaded) return;
+    _archiveLoaded = true;
+    if (_archiveStore == null) return;
+    _archive = await _archiveStore.load() ?? TraversalArchive();
+  }
+
+  Future<void> _saveArchive() async {
+    final store = _archiveStore;
+    if (store != null) await store.save(_archive);
+  }
+
+  String _freshId() {
+    var id = DateTime.now().microsecondsSinceEpoch.toString();
+    var suffix = 0;
+    while (_archive.entries.containsKey(id)) {
+      suffix++;
+      id = '${DateTime.now().microsecondsSinceEpoch}-$suffix';
+    }
+    return id;
   }
 }

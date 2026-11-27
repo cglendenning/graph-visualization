@@ -167,6 +167,51 @@ void main() {
       expect(WikipediaService.userAgent, contains('Perihelion'));
       expect(WikipediaService.userAgent, contains('https://'));
     });
+
+    test('articleFor parses lead, narrative sections, and skips backmatter',
+        () async {
+      final body = jsonEncode({
+        'query': {
+          'pages': [
+            {
+              'pageid': 1,
+              'title': 'Apollo 11',
+              'pageimage': 'A_Man_on_the_Moon.jpg',
+              'extract': '''
+Apollo 11 was the American spaceflight that first landed humans on the Moon.
+
+Commander Neil Armstrong and lunar module pilot Buzz Aldrin landed the Apollo Lunar Module Eagle on July 20, 1969.
+
+== Background ==
+In the late 1950s and early 1960s, the United States was engaged in the Cold War with the Soviet Union.
+
+President John F. Kennedy proposed a national goal of landing a man on the Moon before the decade was out.
+
+== Legacy ==
+The mission fulfilled Kennedy's goal and inspired generations of scientists and engineers worldwide.
+
+== See also ==
+Apollo program
+
+== References ==
+NASA archives
+''',
+            },
+          ],
+        },
+      });
+
+      final service = WikipediaService(fetcher: (_) async => body);
+      final article = await service.articleFor('Apollo 11');
+
+      expect(article.title, 'Apollo 11');
+      expect(article.leadImageFileName, 'File:A Man on the Moon.jpg');
+      expect(article.leadParagraphs, hasLength(2));
+      expect(article.sections.map((s) => s.heading), ['Background', 'Legacy']);
+      expect(article.hasMoreSections, isTrue);
+      expect(article.estimatedReadingMinutes, greaterThanOrEqualTo(1));
+      expect(service.isArticleCached('Apollo 11'), isTrue);
+    });
   });
 }
 
