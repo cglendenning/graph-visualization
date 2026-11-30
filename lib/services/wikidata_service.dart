@@ -886,15 +886,16 @@ LIMIT 200''';
       _absorb(await _keepWithParagraph(rows), qid, chosen, taken);
     }
 
-    // Last resort for a thinly connected topic: drop the requirement that a
-    // neighbor have its own article, and let the blocked properties back in.
-    // A duller satellite beats an empty seat.
+    // Last resort for a thinly connected topic: drop the sitelink floor and
+    // paragraph length check, and let blocked properties back in, while STILL
+    // strictly requiring an English Wikipedia article so every satellite opens
+    // a real article in the reader.
     if (chosen.length < seatCount && clock.elapsed < sampleBudget) {
       final fallback = List<PropertyLink>.of(all)..shuffle(_random);
       final rows = await _neighborRows(
         qid,
         fallback.take(propertiesSampled).toList(growable: false),
-        requireArticle: false,
+        requireArticle: true,
         minSitelinks: 0,
       );
       _absorb(rows, qid, chosen, taken);
@@ -1151,6 +1152,8 @@ LIMIT 600''';
       if (label == null) continue;
       // A page from Wikipedia's own scaffolding is not a topic.
       if (_namespacedTitle.hasMatch(label)) continue;
+      final article = _value(row, 'article');
+      if (article != null && _namespacedTitle.hasMatch(article)) continue;
       if (freshCategoryOnly) {
         final category = WikidataCategoryMap.forTypes(types[qid] ?? const []);
         if (onScreen.contains(category)) continue;

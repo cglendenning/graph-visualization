@@ -85,7 +85,18 @@ class WikidataNeighbor {
   final bool incoming;
 
   /// Reads with the center as the subject.
-  String get phrasing => incoming ? '$relation of' : relation;
+  ///
+  /// When [incoming] is true and [relation] already ends with "of" (e.g.
+  /// "member of", "capital of"), invert to `has <noun>` instead of producing
+  /// awkward duplicates like "member of of".
+  String get phrasing {
+    if (!incoming) return relation;
+    final trimmed = relation.trim();
+    if (trimmed.toLowerCase().endsWith(' of') && trimmed.length > 3) {
+      return 'has ${trimmed.substring(0, trimmed.length - 3)}';
+    }
+    return '$trimmed of';
+  }
 
   Map<String, dynamic> toJson() => {
     'node': node.toJson(),

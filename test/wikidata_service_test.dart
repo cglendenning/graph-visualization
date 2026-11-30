@@ -205,6 +205,47 @@ void main() {
       final austria = n.firstWhere((x) => x.node.qid == 'Q40');
       expect(austria.incoming, isFalse);
       expect(austria.phrasing, 'capital of');
+
+      const member = WikidataNeighbor(
+        node: WikidataNode(
+          qid: 'Q715',
+          label: 'Heilbronn',
+          description: '',
+          category: NodeCategory.place,
+        ),
+        relation: 'member of',
+        incoming: true,
+      );
+      expect(member.phrasing, 'has member');
+    });
+
+    test('always requires an English Wikipedia article even on fallback pass',
+        () async {
+      final neighborQueries = <String>[];
+      final service = WikidataService(
+        fetcher: (url) async {
+          final q = url.queryParameters['query'] ?? '';
+          if (q.contains('SELECT DISTINCT ?pd')) {
+            return _bindings([_row({'pd': '${_wd}P19', 'dir': 'in'})]);
+          }
+          if (url.host == 'query.wikidata.org') {
+            neighborQueries.add(q);
+          }
+          // Empty results force every tiered round plus the fallback pass.
+          return _bindings([]);
+        },
+        random: Random(1),
+      );
+
+      await service.sampleNeighbors('Q1741');
+
+      expect(neighborQueries, isNotEmpty);
+      for (final query in neighborQueries) {
+        expect(
+          query,
+          contains('schema:isPartOf <https://en.wikipedia.org/>'),
+        );
+      }
     });
 
     test('never exceeds the six seats', () async {
