@@ -140,12 +140,15 @@ class _GraphScreenState extends State<GraphScreen>
       _controller.forward(from: 0);
 
       // Draw the next rosette for each satellite while the reader is looking
-      // at this one. Whichever they tap is then already in hand.
+      // at this one, biased by the exact chain that would reach each satellite.
       final arrived = _session.rosette;
       if (arrived != null) {
         widget.wikidata
           ..cancelPendingPrefetch()
-          ..prefetch(arrived.occupied.map((n) => n.node.qid))
+          ..prefetch(
+            arrived.occupied.map((n) => n.node.qid),
+            trails: _session.prefetchTrailsForCurrent(),
+          )
           ..prefetchRandomTopics();
       }
     } on Object catch (error) {

@@ -1,6 +1,7 @@
 import '../models/rosette_layout.dart';
 import '../models/rosette_state.dart';
 import '../models/wikidata_node.dart';
+import 'trail_semantics.dart';
 import 'traversal_archive.dart';
 import 'wikidata_service.dart';
 
@@ -227,11 +228,17 @@ class TraversalSession {
       return;
     }
 
+    final taken = leaving.seats[seat]!;
     final back = _returnLink(leaving, seat);
+    final trail = _trailContextForTarget(
+      taken.node,
+      relationFromParent: taken.phrasing,
+    );
     final next = await _build(
       qid,
       arrivedFrom: back,
       returnSeat: RosetteLayout.oppositeSeat(seat),
+      trail: trail,
     );
     _history.add(leaving);
     if (parentId != null) _historyIds.add(parentId);
@@ -287,13 +294,82 @@ class TraversalSession {
     );
   }
 
+  /// Builds a per-satellite [TrailContext] map for background prefetching so
+  /// every warmed satellite is already semantically biased by the chain that
+  /// would reach it if tapped.
+  Map<String, TrailContext> prefetchTrailsForCurrent() {
+    final current = _rosette;
+    if (current == null) return const {};
+    return {
+      for (final neighbor in current.occupied)
+        neighbor.node.qid: _trailContextForTarget(
+          neighbor.node,
+          relationFromParent: neighbor.phrasing,
+        ),
+    };
+  }
+
+  TrailContext _trailContextForTarget(
+    WikidataNode target, {
+    String? relationFromParent,
+  }) {
+    final steps = <TrailStep>[];
+    final states = <RosetteState>[
+      ..._history,
+      ?_rosette,
+    ];
+
+    for (var i = 0; i < states.length; i++) {
+      final center = states[i].center;
+      String? incomingRel;
+      if (i > 0) {
+        final prev = states[i - 1];
+        final prevSeat = prev.seatOf(center.qid);
+        if (prevSeat != null) {
+          incomingRel = prev.seats[prevSeat]?.phrasing;
+        }
+      }
+      steps.add(
+        TrailStep(
+          qid: center.qid,
+          label: center.label,
+          category: center.category,
+          description: center.description,
+          relationFromParent: incomingRel,
+        ),
+      );
+    }
+
+    steps.add(
+      TrailStep(
+        qid: target.qid,
+        label: target.label,
+        category: target.category,
+        description: target.description,
+        relationFromParent: relationFromParent,
+      ),
+    );
+    return TrailContext(steps);
+  }
+
   Future<RosetteState> _build(
     String qid, {
     required WikidataNeighbor? arrivedFrom,
     int? returnSeat,
+    TrailContext? trail,
   }) async {
     final center = await _service.node(qid);
-    final drawn = await _service.sampleNeighbors(qid);
+    final effectiveTrail =
+        trail ??
+        TrailContext([
+          TrailStep(
+            qid: center.qid,
+            label: center.label,
+            category: center.category,
+            description: center.description,
+          ),
+        ]);
+    final drawn = await _service.sampleNeighbors(qid, trail: effectiveTrail);
     final properties = await _service.propertiesFor(qid);
 
     final seats = List<WikidataNeighbor?>.filled(RosetteLayout.seatCount, null);

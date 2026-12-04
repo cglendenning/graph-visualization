@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import '../models/node_category.dart';
 import '../models/wikidata_profile.dart';
 import '../models/wikidata_node.dart';
+import 'trail_semantics.dart';
 import 'wikidata_category_map.dart';
 import 'wikidata_profile_store.dart';
 
@@ -55,13 +56,26 @@ class WikidataService {
   /// starting topics and satellites can mildly prefer illustrated subjects.
   final Map<String, bool> _hasImage = {};
 
+  /// Bounded in-memory caches of Wikipedia lead text and non-hidden categories
+  /// captured during the existing batched intro check. Used on-device to score
+  /// semantic continuity along a trail at zero extra network cost.
+  final Map<String, String> _introTextCache = {};
+  final Map<String, List<String>> _wikiCategoryCache = {};
+
+  String? cachedIntroFor(String qid) => _introTextCache[qid];
+  List<String> cachedCategoriesFor(String qid) =>
+      _wikiCategoryCache[qid] ?? const [];
+
   /// Rosettes drawn ahead of time for satellites currently on screen.
   ///
   /// Consumed on use rather than kept: the draw is meant to be random, so a
-  /// later return to the same topic should produce a different six.
-  final Map<String, List<WikidataNeighbor>> _readyDraws = {};
+  /// later return to the same topic should produce a different six. Keyed
+  /// alongside the trail signature so each warmed draw reflects the chain that
+  /// led to it.
+  final Map<String, _ReadyDraw> _readyDraws = {};
 
   final List<String> _prefetchQueue = <String>[];
+  final Map<String, TrailContext> _prefetchTrails = <String, TrailContext>{};
   final Set<String> _prefetching = <String>{};
 
   /// Ticks whenever something becomes ready or is consumed, so the rosette
@@ -331,12 +345,14 @@ class WikidataService {
         'format': 'json',
         'formatversion': '2',
         'titles': titles.join('|'),
-        'prop': 'pageprops|extracts|pageimages',
+        'prop': 'pageprops|extracts|pageimages|categories',
         'ppprop': 'wikibase_item',
         'piprop': 'name',
         'exintro': '1',
         'explaintext': '1',
         'exlimit': '$introBatchSize',
+        'clshow': '!hidden',
+        'cllimit': 'max',
       });
 
   static Uri profileUrl(String qid) {
@@ -472,6 +488,24 @@ LIMIT 80''');
             (page['pageprops'] as Map<String, dynamic>?)?['wikibase_item'];
         if (qid is! String || !_qid.hasMatch(qid)) continue;
         final intro = (page['extract'] as String?)?.trim() ?? '';
+        if (intro.isNotEmpty) {
+          _remember(
+            _introTextCache,
+            qid,
+            intro.length > 900 ? intro.substring(0, 900) : intro,
+          );
+        }
+        final rawCats = page['categories'];
+        if (rawCats is List && rawCats.isNotEmpty) {
+          final catNames = <String>[
+            for (final entry in rawCats)
+              if (entry is Map<String, dynamic> && entry['title'] is String)
+                entry['title'] as String,
+          ];
+          if (catNames.isNotEmpty) {
+            _remember(_wikiCategoryCache, qid, catNames);
+          }
+        }
         final hasImage =
             page['pageimage'] is String &&
             (page['pageimage'] as String).trim().isNotEmpty;
@@ -693,39 +727,52 @@ LIMIT 200''';
     return links;
   }
 
-  /// Draws six neighbors, as varied as the data allows.
-  ///
-  /// Filling all six matters more than any single preference, so the seats
-  /// are filled in descending order of pickiness:
-  ///
-  ///  1. one per property, each a category not yet on screen
-  ///  2. one per property, any category
-  ///  3. anything left over, so a rich property can cover for sparse ones
-  ///
-  /// If the drawn properties still cannot fill six, another slice of the
-  /// property list is drawn, and finally the filters themselves are relaxed.
-  Future<List<WikidataNeighbor>> sampleNeighbors(String qid) async {
-    // A draw warmed while the user was reading is taken as-is, which is what
-    // makes the jump feel immediate. It is removed on use so that coming back
-    // here later draws afresh.
-    final ready = _readyDraws.remove(qid);
-    if (ready != null && ready.isNotEmpty) {
+  /// Draws six neighbors, semantically biased toward [trail] when present
+  /// while reserving a lateral exit seat and guaranteeing every satellite has
+  /// an English Wikipedia article.
+  Future<List<WikidataNeighbor>> sampleNeighbors(
+    String qid, {
+    TrailContext? trail,
+  }) async {
+    // A draw warmed while the user was reading is taken as-is when its trail
+    // signature matches (or when no trail was specified), keeping taps instant.
+    final wantSig = trail?.signature ?? '';
+    final ready = _readyDraws[qid];
+    if (ready != null &&
+        ready.neighbors.isNotEmpty &&
+        (wantSig.isEmpty ||
+            ready.signature.isEmpty ||
+            ready.signature == wantSig)) {
+      _readyDraws.remove(qid);
       _cacheChanged();
-      return ready;
+      return ready.neighbors;
     }
-    return _drawNeighbors(qid);
+    return _drawNeighbors(qid, trail: trail);
   }
 
   /// Warms [qids] in the background so tapping one is instant.
   ///
-  /// Fire and forget: nothing here is awaited by the caller, and a failure
-  /// only means the tap falls back to fetching on demand.
-  void prefetch(Iterable<String> qids) {
+  /// When [trails] is provided, each satellite's draw is semantically biased
+  /// by the exact chain that would reach it if tapped.
+  void prefetch(Iterable<String> qids, {Map<String, TrailContext>? trails}) {
     for (final qid in qids) {
       if (!_qid.hasMatch(qid)) continue;
-      if (_readyDraws.containsKey(qid) ||
-          _prefetching.contains(qid) ||
-          _prefetchQueue.contains(qid)) {
+      final trail = trails?[qid];
+      final wantSig = trail?.signature ?? '';
+      final existing = _readyDraws[qid];
+      if (existing != null &&
+          (wantSig.isEmpty || existing.signature == wantSig)) {
+        continue;
+      }
+      if (existing != null && wantSig.isNotEmpty) {
+        // Trail direction changed since this QID was last warmed; replace it.
+        _readyDraws.remove(qid);
+        _cacheChanged();
+      }
+      if (trail != null) {
+        _prefetchTrails[qid] = trail;
+      }
+      if (_prefetching.contains(qid) || _prefetchQueue.contains(qid)) {
         continue;
       }
       _prefetchQueue.add(qid);
@@ -736,7 +783,10 @@ LIMIT 200''';
   /// Drops queued work that is no longer worth doing — the user has moved on
   /// and those satellites are off screen. Work already in flight is allowed
   /// to finish, since its result is still worth caching.
-  void cancelPendingPrefetch() => _prefetchQueue.clear();
+  void cancelPendingPrefetch() {
+    _prefetchQueue.clear();
+    _prefetchTrails.clear();
+  }
 
   /// Whether any warming is still queued or in flight.
   bool get isPrefetching =>
@@ -791,10 +841,18 @@ LIMIT 200''';
         attempts++;
         final qid = await mainstreamStartQid();
         if (_readyRandom.contains(qid)) continue;
-        await node(qid);
-        final draw = await _drawNeighbors(qid);
+        final center = await node(qid);
+        final rootTrail = TrailContext([
+          TrailStep(
+            qid: center.qid,
+            label: center.label,
+            category: center.category,
+            description: center.description,
+          ),
+        ]);
+        final draw = await _drawNeighbors(qid, trail: rootTrail);
         if (draw.length < randomWarmMinSeats) continue;
-        _remember(_readyDraws, qid, draw);
+        _remember(_readyDraws, qid, _ReadyDraw(draw, rootTrail.signature));
         _readyRandom.add(qid);
         _cacheChanged();
       }
@@ -810,17 +868,18 @@ LIMIT 200''';
     while (_prefetching.length < maxConcurrentPrefetch &&
         _prefetchQueue.isNotEmpty) {
       final qid = _prefetchQueue.removeAt(0);
+      final trail = _prefetchTrails.remove(qid);
       _prefetching.add(qid);
-      unawaited(_warm(qid));
+      unawaited(_warm(qid, trail: trail));
     }
   }
 
-  Future<void> _warm(String qid) async {
+  Future<void> _warm(String qid, {TrailContext? trail}) async {
     try {
       await node(qid);
-      final draw = await _drawNeighbors(qid);
+      final draw = await _drawNeighbors(qid, trail: trail);
       if (draw.isNotEmpty) {
-        _remember(_readyDraws, qid, draw);
+        _remember(_readyDraws, qid, _ReadyDraw(draw, trail?.signature ?? ''));
         _cacheChanged();
       }
     } on Object catch (error) {
@@ -841,13 +900,47 @@ LIMIT 200''';
     cache[key] = value;
   }
 
-  Future<List<WikidataNeighbor>> _drawNeighbors(String qid) async {
+  TrailContext? _enrichTrail(TrailContext? trail) {
+    if (trail == null || trail.isEmpty) return null;
+    final enriched = <TrailStep>[
+      for (final step in trail.steps)
+        TrailStep(
+          qid: step.qid,
+          label: step.label,
+          category: step.category,
+          description: step.description.isNotEmpty
+              ? step.description
+              : (_nodeCache[step.qid]?.description ?? ''),
+          relationFromParent: step.relationFromParent,
+          introText: step.introText ?? _introTextCache[step.qid],
+          wikiCategories: step.wikiCategories.isNotEmpty
+              ? step.wikiCategories
+              : (_wikiCategoryCache[step.qid] ?? const []),
+        ),
+    ];
+    return TrailContext(enriched);
+  }
+
+  Future<List<WikidataNeighbor>> _drawNeighbors(
+    String qid, {
+    TrailContext? trail,
+  }) async {
     final all = await propertiesFor(qid);
     if (all.isEmpty) return const [];
 
-    final preferred =
-        all.where((link) => !blockedProperties.contains(link.pid)).toList()
-          ..shuffle(_random);
+    final enrichedTrail = _enrichTrail(trail);
+    final trailProfile = enrichedTrail == null
+        ? null
+        : TrailSemantics.buildTrailProfile(enrichedTrail);
+
+    final unblocked = all
+        .where((link) => !blockedProperties.contains(link.pid))
+        .toList(growable: false);
+    final preferred = TrailSemantics.orderProperties(
+      unblocked,
+      enrichedTrail,
+      _random,
+    );
 
     final chosen = <WikidataNeighbor>[];
     final taken = <String>{};
@@ -883,7 +976,14 @@ LIMIT 200''';
         requireArticle: true,
         minSitelinks: notabilityTiers[round],
       );
-      _absorb(await _keepWithParagraph(rows), qid, chosen, taken);
+      _absorb(
+        await _keepWithParagraph(rows),
+        qid,
+        chosen,
+        taken,
+        trail: enrichedTrail,
+        trailProfile: trailProfile,
+      );
     }
 
     // Last resort for a thinly connected topic: drop the sitelink floor and
@@ -891,14 +991,25 @@ LIMIT 200''';
     // strictly requiring an English Wikipedia article so every satellite opens
     // a real article in the reader.
     if (chosen.length < seatCount && clock.elapsed < sampleBudget) {
-      final fallback = List<PropertyLink>.of(all)..shuffle(_random);
+      final fallback = TrailSemantics.orderProperties(
+        all,
+        enrichedTrail,
+        _random,
+      );
       final rows = await _neighborRows(
         qid,
         fallback.take(propertiesSampled).toList(growable: false),
         requireArticle: true,
         minSitelinks: 0,
       );
-      _absorb(rows, qid, chosen, taken);
+      _absorb(
+        rows,
+        qid,
+        chosen,
+        taken,
+        trail: enrichedTrail,
+        trailProfile: trailProfile,
+      );
     }
 
     // A stub — a hamlet, a minor species — can genuinely hold fewer than six
@@ -908,7 +1019,14 @@ LIMIT 200''';
     if (chosen.length < seatCount &&
         chosen.isNotEmpty &&
         clock.elapsed < sampleBudget) {
-      await _fillFromSecondHop(chosen.first, qid, chosen, taken);
+      await _fillFromSecondHop(
+        chosen.first,
+        qid,
+        chosen,
+        taken,
+        trail: enrichedTrail,
+        trailProfile: trailProfile,
+      );
     }
 
     return chosen.take(seatCount).toList(growable: false);
@@ -918,8 +1036,10 @@ LIMIT 200''';
     WikidataNeighbor seed,
     String centerQid,
     List<WikidataNeighbor> chosen,
-    Set<String> taken,
-  ) async {
+    Set<String> taken, {
+    TrailContext? trail,
+    SemanticProfile? trailProfile,
+  }) async {
     // Outgoing statements only. The incoming direction is the expensive one,
     // and a stub's neighbor is reached purely to borrow a few extra seats.
     final rows = await _select('''
@@ -937,7 +1057,14 @@ SELECT ?pd ?dir ?other ?article ?otherLabel ?propLabel ?type WHERE {
 LIMIT 60''');
 
     final staged = <WikidataNeighbor>[];
-    _absorb(rows, seed.node.qid, staged, {...taken, centerQid});
+    _absorb(
+      rows,
+      seed.node.qid,
+      staged,
+      {...taken, centerQid},
+      trail: trail,
+      trailProfile: trailProfile,
+    );
 
     for (final hop in staged) {
       if (chosen.length == seatCount) return;
@@ -1090,14 +1217,21 @@ LIMIT 600''';
     return kept;
   }
 
-  /// Adds whatever [rows] can contribute to [chosen], in the three passes
-  /// described on [sampleNeighbors].
+  /// Adds whatever [rows] can contribute to [chosen].
+  ///
+  /// When [trail] and [trailProfile] are present, seats are chosen with
+  /// semantic awareness of the active chain: 4 focused seats that deepen the
+  /// current direction, 1 lateral/serendipitous exit seat from a distinct
+  /// property/category, and a 6th focused backup seat (used at roots or if
+  /// the return link matches another candidate).
   void _absorb(
     List<Map<String, dynamic>> rows,
     String centerQid,
     List<WikidataNeighbor> chosen,
-    Set<String> taken,
-  ) {
+    Set<String> taken, {
+    TrailContext? trail,
+    SemanticProfile? trailProfile,
+  }) {
     final grouped = <String, List<Map<String, dynamic>>>{};
     final types = <String, List<String>>{};
     for (final row in rows) {
@@ -1111,6 +1245,18 @@ LIMIT 600''';
       if (type != null) (types[other] ??= []).add(_localName(type));
     }
     if (grouped.isEmpty) return;
+
+    if (trail != null && trailProfile != null && !trailProfile.isEmpty) {
+      _absorbSemantically(
+        grouped: grouped,
+        types: types,
+        chosen: chosen,
+        taken: taken,
+        trail: trail,
+        trailProfile: trailProfile,
+      );
+      return;
+    }
 
     final groups = grouped.values.toList()..shuffle(_random);
 
@@ -1129,6 +1275,171 @@ LIMIT 600''';
       }
       if (chosen.length == seatCount) return;
     }
+  }
+
+  void _absorbSemantically({
+    required Map<String, List<Map<String, dynamic>>> grouped,
+    required Map<String, List<String>> types,
+    required List<WikidataNeighbor> chosen,
+    required Set<String> taken,
+    required TrailContext trail,
+    required SemanticProfile trailProfile,
+  }) {
+    final scored = <_ScoredCandidate>[];
+    final seenInRound = <String>{};
+
+    for (final entry in grouped.entries) {
+      final propKey = entry.key;
+      final pid = propKey.split('|').first;
+      for (final row in entry.value) {
+        final qid = _localName(_value(row, 'other') ?? '');
+        if (taken.contains(qid) || !seenInRound.add(qid)) continue;
+        final label = _readableLabel(row, qid);
+        if (label == null || _namespacedTitle.hasMatch(label)) continue;
+        final article = _value(row, 'article');
+        if (article != null && _namespacedTitle.hasMatch(article)) continue;
+
+        final category = WikidataCategoryMap.forTypes(types[qid] ?? const []);
+        final relation = _value(row, 'propLabel') ?? 'related to';
+        final baseScore = TrailSemantics.scoreCandidate(
+          trailProfile: trailProfile,
+          trail: trail,
+          qid: qid,
+          pid: pid,
+          label: label,
+          relation: relation,
+          category: category,
+          introText: _introTextCache[qid],
+          wikiCategories: _wikiCategoryCache[qid] ?? const [],
+          hasImage: _hasImage[qid] == true,
+        );
+        final neighbor = WikidataNeighbor(
+          node: WikidataNode(
+            qid: qid,
+            label: label,
+            description: '',
+            category: category,
+            articleTitle: article,
+          ),
+          relation: relation,
+          incoming: _value(row, 'dir') == 'in',
+        );
+        scored.add(
+          _ScoredCandidate(
+            neighbor: neighbor,
+            propKey: propKey,
+            baseScore: baseScore,
+            rankScore: baseScore + _random.nextDouble() * 0.05,
+          ),
+        );
+      }
+    }
+
+    if (scored.isEmpty) return;
+
+    final usedProps = <String>{};
+    final usedCategories = chosen.map((n) => n.node.category).toSet();
+    final remaining = List<_ScoredCandidate>.of(scored)
+      ..sort((a, b) => b.rankScore.compareTo(a.rankScore));
+
+    void accept(_ScoredCandidate pick) {
+      remaining.remove(pick);
+      taken.add(pick.neighbor.node.qid);
+      usedProps.add(pick.propKey);
+      usedCategories.add(pick.neighbor.node.category);
+      chosen.add(pick.neighbor);
+    }
+
+    // Reserve slot index 4 (the 5th chosen neighbor) as a lateral off-ramp
+    // when we have enough candidates; seats 0..3 stay strongly focused, and
+    // seat 5 is a 5th focused pick (shown at roots or if return link collides).
+    const int lateralSeatIndex = 4;
+
+    while (chosen.length < seatCount && remaining.isNotEmpty) {
+      if (chosen.length == lateralSeatIndex && remaining.length >= 2) {
+        final lateral = _pickLateralExit(
+          remaining,
+          usedProps: usedProps,
+          usedCategories: usedCategories,
+          ancestorQids: trail.ancestorQids,
+        );
+        if (lateral != null) {
+          accept(lateral);
+          continue;
+        }
+      }
+
+      final focused = _pickFocused(
+        remaining,
+        usedProps: usedProps,
+        usedCategories: usedCategories,
+      );
+      accept(focused);
+    }
+  }
+
+  /// Picks the strongest semantically aligned candidate, preferring an unused
+  /// property and gently preferring a fresh category when its score is close.
+  _ScoredCandidate _pickFocused(
+    List<_ScoredCandidate> remaining, {
+    required Set<String> usedProps,
+    required Set<NodeCategory> usedCategories,
+  }) {
+    final freshProp = remaining
+        .where((c) => !usedProps.contains(c.propKey))
+        .toList(growable: false);
+    final pool = freshProp.isNotEmpty ? freshProp : remaining;
+    final best = pool.first;
+
+    // If a fresh-category candidate is nearly as semantically relevant, take
+    // it so the rosette keeps visual/conceptual variety without going off-topic.
+    for (final candidate in pool) {
+      if (best.rankScore - candidate.rankScore > 0.10) break;
+      if (!usedCategories.contains(candidate.neighbor.node.category)) {
+        return candidate;
+      }
+    }
+    return best;
+  }
+
+  /// Picks a surprising but recognizable lateral exit: non-ancestor, distinct
+  /// property (and ideally distinct category), from the lower-similarity half
+  /// of the pool so the user always has an off-ramp out of a deep tunnel.
+  _ScoredCandidate? _pickLateralExit(
+    List<_ScoredCandidate> remaining, {
+    required Set<String> usedProps,
+    required Set<NodeCategory> usedCategories,
+    required Set<String> ancestorQids,
+  }) {
+    final nonAncestors = remaining
+        .where((c) => !ancestorQids.contains(c.neighbor.node.qid))
+        .toList(growable: false);
+    if (nonAncestors.isEmpty) return null;
+
+    // Take the lower-similarity half of remaining candidates so the exit
+    // genuinely pivots away from the current thread.
+    final tailStart = nonAncestors.length ~/ 2;
+    final lowerBand = nonAncestors.sublist(tailStart);
+
+    final distinctPropCat = lowerBand
+        .where(
+          (c) =>
+              !usedProps.contains(c.propKey) &&
+              !usedCategories.contains(c.neighbor.node.category),
+        )
+        .toList(growable: false);
+    final distinctProp = lowerBand
+        .where((c) => !usedProps.contains(c.propKey))
+        .toList(growable: false);
+    final pool = distinctPropCat.isNotEmpty
+        ? distinctPropCat
+        : (distinctProp.isNotEmpty ? distinctProp : lowerBand);
+
+    final illustrated = pool
+        .where((c) => _hasImage[c.neighbor.node.qid] == true)
+        .toList(growable: false);
+    final finalPool = illustrated.isNotEmpty ? illustrated : pool;
+    return finalPool[_random.nextInt(finalPool.length)];
   }
 
   /// Seats one neighbor from [group] if it can. Returns whether it did.
@@ -1278,6 +1589,27 @@ LIMIT 600''';
       client.close();
     }
   }
+}
+
+class _ReadyDraw {
+  const _ReadyDraw(this.neighbors, this.signature);
+
+  final List<WikidataNeighbor> neighbors;
+  final String signature;
+}
+
+class _ScoredCandidate {
+  const _ScoredCandidate({
+    required this.neighbor,
+    required this.propKey,
+    required this.baseScore,
+    required this.rankScore,
+  });
+
+  final WikidataNeighbor neighbor;
+  final String propKey;
+  final double baseScore;
+  final double rankScore;
 }
 
 /// Convenience for the UI, which colors by category.
