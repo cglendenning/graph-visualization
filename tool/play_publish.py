@@ -57,9 +57,11 @@ No account. No advertising. No analytics. Nothing about you is collected or stor
 Perihelion needs an internet connection, because the graph is the whole of Wikidata rather than a copy in your pocket."""
 
 RELEASE_NOTES = (
-    "Multi-modal editorial reader with open-licensed Wikimedia Commons photos, "
-    "inline audio and archival video clips, richer Wikipedia article sections, "
-    "a branching knowledge-map trail, and more recognizable mainstream topics."
+    "On-device semantic trail steering keeps satellites relevant to the path "
+    "you are exploring while preserving instant taps and a lateral exit; "
+    "every satellite now guarantees an English Wikipedia article, double-of "
+    "labels are fixed, and tapping a return satellite steps back cleanly "
+    "without creating duplicate loops on the Knowledge Map."
 )
 
 

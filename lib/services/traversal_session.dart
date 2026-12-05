@@ -210,6 +210,23 @@ class TraversalSession {
     if (seat == null) {
       throw ArgumentError('$qid is not currently on screen');
     }
+
+    // Tapping an ancestor already on the active chain (including the return
+    // satellite seated opposite the direction of travel) steps back to that
+    // exact saved screen rather than creating a duplicate loop on the map.
+    for (var i = _history.length - 1; i >= 0; i--) {
+      if (_history[i].center.qid == qid) {
+        _rosette = _history[i];
+        _history.removeRange(i, _history.length);
+        if (i < _historyIds.length) {
+          _archive.currentId = _historyIds[i];
+          _historyIds.removeRange(i, _historyIds.length);
+          await _saveArchive();
+        }
+        return;
+      }
+    }
+
     final parentId = _archive.currentId;
     final existing = parentId == null
         ? null
@@ -294,18 +311,24 @@ class TraversalSession {
     );
   }
 
+  /// Whether [qid] is already an ancestor on the active trail, meaning tapping
+  /// it steps back instantly without touching the network.
+  bool isAncestor(String qid) => _history.any((r) => r.center.qid == qid);
+
   /// Builds a per-satellite [TrailContext] map for background prefetching so
   /// every warmed satellite is already semantically biased by the chain that
-  /// would reach it if tapped.
+  /// would reach it if tapped. Ancestors are omitted because tapping them
+  /// restores a saved screen instantaneously with no network calls.
   Map<String, TrailContext> prefetchTrailsForCurrent() {
     final current = _rosette;
     if (current == null) return const {};
     return {
       for (final neighbor in current.occupied)
-        neighbor.node.qid: _trailContextForTarget(
-          neighbor.node,
-          relationFromParent: neighbor.phrasing,
-        ),
+        if (!isAncestor(neighbor.node.qid))
+          neighbor.node.qid: _trailContextForTarget(
+            neighbor.node,
+            relationFromParent: neighbor.phrasing,
+          ),
     };
   }
 

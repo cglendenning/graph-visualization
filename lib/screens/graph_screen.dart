@@ -139,16 +139,14 @@ class _GraphScreenState extends State<GraphScreen>
       });
       _controller.forward(from: 0);
 
-      // Draw the next rosette for each satellite while the reader is looking
-      // at this one, biased by the exact chain that would reach each satellite.
+      // Draw the next rosette for each forward satellite while the reader is
+      // looking at this one, biased by the chain that would reach it.
       final arrived = _session.rosette;
       if (arrived != null) {
+        final trails = _session.prefetchTrailsForCurrent();
         widget.wikidata
           ..cancelPendingPrefetch()
-          ..prefetch(
-            arrived.occupied.map((n) => n.node.qid),
-            trails: _session.prefetchTrailsForCurrent(),
-          )
+          ..prefetch(trails.keys, trails: trails)
           ..prefetchRandomTopics();
       }
     } on Object catch (error) {
@@ -460,7 +458,9 @@ class _GraphScreenState extends State<GraphScreen>
             mainAxisSize: MainAxisSize.min,
             children: [
               _ReadyMark(
-                ready: widget.wikidata.hasReadyDraw(p.node.qid),
+                ready:
+                    _session.isAncestor(p.node.qid) ||
+                    widget.wikidata.hasReadyDraw(p.node.qid),
                 child: NodeCircle(
                   radius: p.radius,
                   hue: p.node.category.color,

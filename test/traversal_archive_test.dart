@@ -161,4 +161,41 @@ void main() {
       expect(store.archive!.currentId, rootId);
     },
   );
+
+  test(
+    'tapping the return satellite steps back without creating a duplicate loop node',
+    () async {
+      final world = _World();
+      final store = _MemoryArchiveStore();
+      final session = TraversalSession(
+        service: WikidataService(fetcher: world.call, random: Random(5)),
+        archiveStore: store,
+      );
+
+      await session.startAt('Q1');
+      final rootId = session.currentTrailId!;
+      final rootSeats = [for (final s in session.rosette!.seats) s?.node.qid];
+      final childQid = session.rosette!.occupied.first.node.qid;
+
+      await session.jumpTo(childQid);
+      expect(session.trailEntries, hasLength(2));
+      expect(session.rosette!.seatOf('Q1'), isNotNull);
+      expect(session.isAncestor('Q1'), isTrue);
+      expect(session.prefetchTrailsForCurrent().containsKey('Q1'), isFalse);
+
+      // Tap the return satellite Q1 directly rather than the BACK button.
+      final drawsBefore = world.draw;
+      await session.jumpTo('Q1');
+
+      expect(world.draw, drawsBefore, reason: 'returning via satellite must not redraw');
+      expect(session.currentTrailId, rootId);
+      expect(session.depth, 0);
+      expect(session.trailEntries, hasLength(2));
+      expect(
+        [for (final s in session.rosette!.seats) s?.node.qid],
+        equals(rootSeats),
+      );
+      expect(store.archive!.currentId, rootId);
+    },
+  );
 }
